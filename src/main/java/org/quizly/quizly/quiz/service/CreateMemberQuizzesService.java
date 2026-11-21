@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -29,6 +30,7 @@ import org.quizly.quizly.core.domain.repository.SolveHistoryRepository;
 import org.quizly.quizly.core.exception.DomainException;
 import org.quizly.quizly.core.exception.error.BaseErrorCode;
 import org.quizly.quizly.core.util.AsyncTaskUtil;
+import org.quizly.quizly.core.util.TaskSlotLimiter;
 import org.quizly.quizly.core.util.TextProcessingUtil;
 import org.quizly.quizly.oauth.UserPrincipal;
 import org.quizly.quizly.quiz.dto.response.GeneratedQuizResponse;
@@ -52,6 +54,8 @@ public class CreateMemberQuizzesService implements
     private final QuizRepository quizRepository;
     private final ReadUserService readUserService;
     private final SolveHistoryRepository solveHistoryRepository;
+    private final TaskSlotLimiter quizSlotLimiter;
+    private final Executor openAiTaskExecutor;
 
     private static final int DEFAULT_QUIZ_COUNT = 10;
     private static final int CREATE_QUIZ_COUNT = 12;
@@ -82,20 +86,6 @@ public class CreateMemberQuizzesService implements
         }
         User user = readUserResponse.getUser();
 
-        CreateTopicResponse createTopicResponse = createTopicService.execute(
-            CreateTopicRequest.builder()
-                .plainText(request.getPlainText())
-                .build());
-
-        if (createTopicResponse == null || !createTopicResponse.isSuccess()) {
-            log.warn("[CreateMemberQuizzesService] Failed to create topic. Response: {}",
-                createTopicResponse);
-            return CreateMemberQuizzesResponse.builder()
-                .success(false)
-                .errorCode(CreateMemberQuizzesErrorCode.FAILED_CREATE_TOPIC)
-                .build();
-        }
-
         List<String> chunkList = TextProcessingUtil.createChunkList(
             request.getPlainText(), DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP);
         if (chunkList.isEmpty()) {
@@ -107,28 +97,64 @@ public class CreateMemberQuizzesService implements
         }
 
         Quiz.QuizType type = request.getType();
-        List<CompletableFuture<CreateQuizResponse>> futures = AsyncTaskUtil.requestAsyncTasks(
-            chunkList,
-            CREATE_QUIZ_COUNT,
-            DEFAULT_QUIZ_BATCH_SIZE,
-            (chunk, batchSize) -> createQuizService.execute(
-                CreateQuizRequest.builder()
-                    .type(type)
-                    .quizCount(batchSize)
-                    .plainText(chunk)
-                    .build()
-            ),
-            "CreateMemberQuizzesService"
-        );
+        int taskCount = (CREATE_QUIZ_COUNT + DEFAULT_QUIZ_BATCH_SIZE - 1) / DEFAULT_QUIZ_BATCH_SIZE;
+        int acquired = quizSlotLimiter.tryAcquire(taskCount + 1);
+        if (acquired == 0) {
+            return CreateMemberQuizzesResponse.builder()
+                .success(false)
+                .errorCode(CreateMemberQuizzesErrorCode.QUIZ_GENERATION_BUSY)
+                .build();
+        }
 
-        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-        List<GeneratedQuizResponse> generatedQuizResponseList = AsyncTaskUtil.joinAsyncTasks(
-            futures, response -> {
-                if (response.isSuccess()) {
-                    return response.getGeneratedQuizResponseList();
-                }
-                return null;
-            });
+        TaskSlotLimiter.SlotLease lease = quizSlotLimiter.lease(acquired);
+
+        CreateTopicResponse createTopicResponse;
+        List<GeneratedQuizResponse> generatedQuizResponseList;
+        try {
+            CompletableFuture<CreateTopicResponse> topicFuture = lease.track(CompletableFuture
+                .supplyAsync(() -> createTopicService.execute(
+                    CreateTopicRequest.builder()
+                        .plainText(request.getPlainText())
+                        .build()), openAiTaskExecutor)
+                .exceptionally(ex -> {
+                    log.error("[CreateMemberQuizzesService] Topic task failed", ex);
+                    return null;
+                }));
+
+            List<CompletableFuture<CreateQuizResponse>> futures = AsyncTaskUtil.requestAsyncTasks(
+                chunkList,
+                CREATE_QUIZ_COUNT,
+                DEFAULT_QUIZ_BATCH_SIZE,
+                (chunk, batchSize) -> createQuizService.execute(
+                    CreateQuizRequest.builder()
+                        .type(type)
+                        .quizCount(batchSize)
+                        .plainText(chunk)
+                        .build()
+                ),
+                "CreateMemberQuizzesService"
+            ).stream().map(lease::track).toList();
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            createTopicResponse = topicFuture.join();
+            generatedQuizResponseList = AsyncTaskUtil.joinAsyncTasks(
+                futures, response -> {
+                    if (response.isSuccess()) {
+                        return response.getGeneratedQuizResponseList();
+                    }
+                    return null;
+                });
+        } finally {
+            lease.releaseAll();
+        }
+
+        if (createTopicResponse == null || !createTopicResponse.isSuccess()) {
+            log.warn("[CreateMemberQuizzesService] Failed to create topic. Response: {}",
+                createTopicResponse);
+            return CreateMemberQuizzesResponse.builder()
+                .success(false)
+                .errorCode(CreateMemberQuizzesErrorCode.FAILED_CREATE_TOPIC)
+                .build();
+        }
 
         if (generatedQuizResponseList.isEmpty()
             || generatedQuizResponseList.size() < DEFAULT_QUIZ_COUNT) {
@@ -196,7 +222,9 @@ public class CreateMemberQuizzesService implements
         FAILED_CREATE_CHUNK(HttpStatus.INTERNAL_SERVER_ERROR, "텍스트 청크 생성에 실패하였습니다."),
         FAILED_CREATE_OPENAI_REQUEST(HttpStatus.INTERNAL_SERVER_ERROR, "OPENAI 서버 요청 생성에 실패하였습니다."),
         OPENAI_QUIZ_GENERATION_FAILED(HttpStatus.INTERNAL_SERVER_ERROR,
-            "OPENAI 서버에서 퀴즈 생성에 실패하였습니다.");
+            "OPENAI 서버에서 퀴즈 생성에 실패하였습니다."),
+        QUIZ_GENERATION_BUSY(HttpStatus.SERVICE_UNAVAILABLE,
+            "현재 문제 생성 요청이 많습니다. 잠시 후 다시 시도해주세요.");
 
         private final HttpStatus httpStatus;
 

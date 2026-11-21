@@ -37,7 +37,7 @@ public class CreateQuizService implements BaseAsyncService<CreateQuizRequest, Cr
 
     private final CreateQuizOpenAiService createQuizOpenAiService;
 
-    @Async("quizTaskExecutor")
+    @Async("openAiTaskExecutor")
     @Override
     public CompletableFuture<CreateQuizResponse> execute(CreateQuizRequest request) {
         if (request == null || !request.isValid()) {
