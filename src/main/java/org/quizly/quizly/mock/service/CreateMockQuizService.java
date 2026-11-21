@@ -38,7 +38,7 @@ public class CreateMockQuizService implements
 
     private final CreateMockExamOpenAiService createMockExamOpenAiService;
 
-    @Async("mockExamTaskExecutor")
+    @Async("openAiTaskExecutor")
     @Override
     public CompletableFuture<CreateMockQuizResponse> execute(CreateMockQuizRequest request) {
         if (request == null || !request.isValid()) {

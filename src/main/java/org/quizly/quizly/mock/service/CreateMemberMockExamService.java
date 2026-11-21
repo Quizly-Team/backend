@@ -22,6 +22,7 @@ import org.quizly.quizly.core.domain.repository.MockExamRepository;
 import org.quizly.quizly.core.exception.DomainException;
 import org.quizly.quizly.core.exception.error.BaseErrorCode;
 import org.quizly.quizly.core.util.AsyncTaskUtil;
+import org.quizly.quizly.core.util.TaskSlotLimiter;
 import org.quizly.quizly.core.util.TextProcessingUtil;
 import org.quizly.quizly.mock.dto.request.CreateMemberMockExamRequest.MockExamType;
 import org.quizly.quizly.mock.dto.response.GeneratedMockExamResponse;
@@ -45,6 +46,7 @@ public class CreateMemberMockExamService implements
     private final ReadUserService readUserService;
     private final MockExamRepository mockExamRepository;
     private final ObjectMapper objectMapper;
+    private final TaskSlotLimiter mockExamSlotLimiter;
 
     private static final int MIN_QUIZ_COUNT = 10;
     private static final int MAX_QUIZ_COUNT = 30;
@@ -91,18 +93,36 @@ public class CreateMemberMockExamService implements
 
         int quizCount = calculateQuizCount(chunkList.size());
 
-        List<CompletableFuture<CreateMockQuizResponse>> createMockQuizResponseFutureList = requestAsyncMockQuizTasks(
-            chunkList, request.getMockExamTypeList(), quizCount
-        );
-        CompletableFuture.allOf(createMockQuizResponseFutureList.toArray(new CompletableFuture[0]))
-            .join();
-        List<GeneratedMockExamResponse> generatedMockExamResponseList = AsyncTaskUtil.joinAsyncTasks(
-            createMockQuizResponseFutureList, response -> {
-                if (response.isSuccess()) {
-                    return response.getGeneratedMockExamResponseList();
-                }
-                return null;
-            });
+        int taskCount =
+            (quizCount + DEFAULT_MOCK_EXAM_BATCH_SIZE - 1) / DEFAULT_MOCK_EXAM_BATCH_SIZE;
+        int acquired = mockExamSlotLimiter.tryAcquire(taskCount);
+        if (acquired == 0) {
+            return CreateMemberMockExamResponse.builder()
+                .success(false)
+                .errorCode(CreateMemberMockExamErrorCode.MOCK_EXAM_GENERATION_BUSY)
+                .build();
+        }
+
+        TaskSlotLimiter.SlotLease lease = mockExamSlotLimiter.lease(acquired);
+
+        List<GeneratedMockExamResponse> generatedMockExamResponseList;
+        try {
+            List<CompletableFuture<CreateMockQuizResponse>> createMockQuizResponseFutureList =
+                requestAsyncMockQuizTasks(chunkList, request.getMockExamTypeList(),
+                    quizCount).stream().map(lease::track).toList();
+            CompletableFuture.allOf(
+                    createMockQuizResponseFutureList.toArray(new CompletableFuture[0]))
+                .join();
+            generatedMockExamResponseList = AsyncTaskUtil.joinAsyncTasks(
+                createMockQuizResponseFutureList, response -> {
+                    if (response.isSuccess()) {
+                        return response.getGeneratedMockExamResponseList();
+                    }
+                    return null;
+                });
+        } finally {
+            lease.releaseAll();
+        }
 
         if (generatedMockExamResponseList.isEmpty()
             || generatedMockExamResponseList.size() < quizCount) {
@@ -252,12 +272,12 @@ public class CreateMemberMockExamService implements
     private int calculateQuizCount(int listSize) {
         int quizCount = listSize * DEFAULT_MOCK_EXAM_BATCH_SIZE;
 
-      if (quizCount < MIN_QUIZ_COUNT) {
-        return MIN_QUIZ_COUNT;
-      }
-      if (quizCount > MAX_QUIZ_COUNT) {
-        return MAX_QUIZ_COUNT;
-      }
+        if (quizCount < MIN_QUIZ_COUNT) {
+            return MIN_QUIZ_COUNT;
+        }
+        if (quizCount > MAX_QUIZ_COUNT) {
+            return MAX_QUIZ_COUNT;
+        }
         return quizCount;
     }
 
@@ -271,7 +291,9 @@ public class CreateMemberMockExamService implements
         FAILED_CREATE_CHUNK(HttpStatus.INTERNAL_SERVER_ERROR, "사용자 입력을 chunk 단위 분리에 실패하였습니다."),
         OPENAI_MOCK_EXAM_GENERATION_FAILED(HttpStatus.INTERNAL_SERVER_ERROR,
             "OPENAI 서버에서 모의고사 생성에 실패하였습니다."),
-        NOT_FOUND_USER(HttpStatus.NOT_FOUND, "유저를 찾을 수 없습니다.");
+        NOT_FOUND_USER(HttpStatus.NOT_FOUND, "유저를 찾을 수 없습니다."),
+        MOCK_EXAM_GENERATION_BUSY(HttpStatus.SERVICE_UNAVAILABLE,
+            "현재 모의고사 생성 요청이 많습니다. 잠시 후 다시 시도해주세요.");
 
         private final HttpStatus httpStatus;
 
